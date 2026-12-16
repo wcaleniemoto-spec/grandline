@@ -3352,19 +3352,40 @@ function computeLaunchVy(isKicker = false, chargeHold = 0, rampSlope = 0, kicker
 
 // --- FLOW COMBO SYSTEM ---
 const COMBO_MAX_TIMER = 4.2;
+const COMBO_MAX_MULT = 5;
+const COMBO_MAX_TRICKS = 10;
+const COMBO_MAX_CHAIN_PTS = 60000;
 const comboState = {
   mult: 1,
   bankedPts: 0,
   timer: 0,
-  tricksInChain: 0
+  tricksInChain: 0,
+  labelCounts: new Map()
 };
 
-function addTrickToCombo(basePoints, label) {
+// Repeating the same trick in one chain pays less each time, so spamming one spin can't farm points.
+function getComboRepeatFactor(label) {
+  const key = String(label || '').replace(/\s*\+?\s*(MUTE GRAB|SAFETY GRAB|JAPAN AIR)/g, '').trim() || 'TRICK';
+  const count = comboState.labelCounts.get(key) || 0;
+  return Math.max(0.1, Math.pow(0.5, count));
+}
+
+function addTrickToCombo(basePoints, label, countsForMult = true) {
+  const key = String(label || '').replace(/\s*\+?\s*(MUTE GRAB|SAFETY GRAB|JAPAN AIR)/g, '').trim() || 'TRICK';
+  const repeatFactor = getComboRepeatFactor(label);
+  comboState.labelCounts.set(key, (comboState.labelCounts.get(key) || 0) + 1);
+  const awarded = Math.round(basePoints * repeatFactor);
   comboState.tricksInChain++;
-  comboState.mult = Math.min(8, comboState.tricksInChain);
-  comboState.bankedPts += Math.round(basePoints);
+  if (countsForMult && repeatFactor >= 0.5) {
+    comboState.mult = Math.min(COMBO_MAX_MULT, comboState.mult + 1);
+  }
+  comboState.bankedPts = Math.min(COMBO_MAX_CHAIN_PTS, comboState.bankedPts + awarded);
   comboState.timer = COMBO_MAX_TIMER;
   updateComboHud();
+  if (comboState.tricksInChain >= COMBO_MAX_TRICKS) {
+    bankComboChain();
+  }
+  return awarded;
 }
 
 function bankComboChain() {
@@ -3379,6 +3400,7 @@ function bankComboChain() {
   comboState.bankedPts = 0;
   comboState.timer = 0;
   comboState.tricksInChain = 0;
+  comboState.labelCounts.clear();
   updateComboHud();
   return totalAwarded;
 }
@@ -3391,6 +3413,7 @@ function resetComboChain(withNotice = false) {
   comboState.bankedPts = 0;
   comboState.timer = 0;
   comboState.tricksInChain = 0;
+  comboState.labelCounts.clear();
   updateComboHud();
 }
 
@@ -3405,6 +3428,38 @@ function updateComboHud() {
   } else {
     hud.style.display = 'none';
   }
+}
+
+// --- SOLID TRACK-EDGE BARRIERS ---
+// The side fences block the rider: they bounce you back with a speed scrape instead of a wipeout.
+let lastBarrierHitTime = -10;
+function collideWithTrackBarrier(tc, onGround) {
+  const maxLane = activeMap.trackWidth * 0.5 - 1.4 - 0.35;
+  const laneX = S.x - tc;
+  if (Math.abs(laneX) <= maxLane) return false;
+
+  const side = Math.sign(laneX);
+  S.x = tc + side * maxLane;
+
+  const outwardVx = S.vx * side;
+  if (outwardVx > 0) {
+    const impact = outwardVx;
+    S.vx = -side * Math.min(impact * 0.25, 4);
+    const scrape = THREE.MathUtils.clamp(1 - impact * 0.012, 0.8, 0.98);
+    S.vz *= scrape;
+
+    if (impact > 3 && S.time - lastBarrierHitTime > 0.35) {
+      lastBarrierHitTime = S.time;
+      playTone(150, 0.12, 'square', Math.min(0.14, 0.04 + impact * 0.006));
+      spawnSnowSpray(S.x, S.y + 0.3, S.z, S.vx, S.vz, Math.min(10, 3 + Math.round(impact * 0.4)), false);
+    }
+  }
+
+  // Turn the skis back toward the track so the rider slides along the fence instead of sticking to it.
+  if (onGround && -Math.sin(S.yaw) * side > 0) {
+    S.yaw *= 0.35;
+  }
+  return true;
 }
 
 // --- PERSONAL BEST GHOST RACER ---
@@ -4612,7 +4667,7 @@ const S = {
   vx: 0, vy: 0, vz: -12,
   yaw: 0, pitch: 0, spin: 0, roll: 0,
   spinV: 0, pitchV: 0, rollV: 0,
-  totalSpin: 0, totalFlip: 0, totalRoll: 0,
+  totalSpin: 0, totalFlip: 0, totalRoll: 0, airSource: "hop",
   corkMix: 0,
   ground: true, airTime: 0,
   grinding: false, grindTime: 0, grindBalance: 0, activeRail: null,
@@ -5204,7 +5259,9 @@ async function completeRun() {
     }
   }
 
-  const baseEarnings = Math.round((S.score * 0.14 + 280) * activeMap.bonusMult * ctrlBonus * chMultApplied) + chFirstBonusCash;
+  const softCapScore = 30000;
+  const cashScore = Math.min(60000, S.score <= softCapScore ? S.score : softCapScore + (S.score - softCapScore) * 0.15);
+  const baseEarnings = Math.round((cashScore * 0.14 + 280) * activeMap.bonusMult * ctrlBonus * chMultApplied) + chFirstBonusCash;
   saveData.cash += baseEarnings;
   saveData.wins += 1;
 
@@ -5363,7 +5420,7 @@ function animate(now) {
     const ctrlLvl = saveData.upgrades.control || 1;
 
     const accelMult = (1 + (spdLvl - 1) * 0.13) * (1 + spec.speedBonus * 0.024);
-    const maxSpeedCap = 68 + (spdLvl - 1) * 3.6 + spec.speedBonus;
+    const maxSpeedCap = 52 + (spdLvl - 1) * 2.6 + spec.speedBonus * 0.7;
     const spinMult = (1 + (spinLvl - 1) * 0.17) * (1 + spec.spinBonus);
     const steerMult = (1 + (ctrlLvl - 1) * 0.16) * (1 + spec.controlBonus);
 
@@ -5388,6 +5445,7 @@ function animate(now) {
         jumpBuffered = false;
         S.vy = computeLaunchVy(false, .14, 0);
         S.ground = false; S.airTime = 0;
+        S.airSource = 'hop';
         playTone(340, .16, 'sine', .14);
       }
     }
@@ -5398,6 +5456,7 @@ function animate(now) {
     if (S.grinding && S.activeRail) {
       S.grindTime += dt;
       S.grindBalance += (Math.sin(S.time * 4.5) * 0.55 - steer * 1.45) * dt;
+      S.vz = Math.min(S.vz, -9);
       S.x = trackCenter(S.z) + S.activeRail.laneX + S.grindBalance * 0.25;
       S.z += S.vz * dt;
       S.y = heightAt(S.x, S.z) + 0.90;
@@ -5412,21 +5471,24 @@ function animate(now) {
 
       if (keys.Space || jumpBuffered) {
         jumpBuffered = false;
-        const railPts = Math.round(S.grindTime * 480);
-        addTrickToCombo(railPts, 'RAIL GRIND');
-        say('RAIL GRIND!', `${S.grindTime.toFixed(1)}s`, railPts * comboState.mult);
+        const railPts = Math.round(Math.min(S.grindTime, 4) * 480);
+        const railMult = comboState.mult;
+        const railAwarded = addTrickToCombo(railPts, 'RAIL GRIND');
+        say('RAIL GRIND!', `${S.grindTime.toFixed(1)}s`, railAwarded * railMult);
         playChord([587.33, 880], 0.22, 0.12);
         S.grinding = false;
         S.activeRail = null;
         S.vy = computeLaunchVy(false, 0.24, 0);
         S.ground = false;
         S.airTime = 0;
+        S.airSource = 'hop';
         updateStanceBadge();
       } else if (S.z < S.activeRail.zEnd || Math.abs(S.grindBalance) > 1.25) {
-        const railPts = Math.round(S.grindTime * 440);
+        const railPts = Math.round(Math.min(S.grindTime, 4) * 440);
         if (railPts > 80) {
-          addTrickToCombo(railPts, 'RAIL GRIND');
-          say('RAIL GRIND!', `${S.grindTime.toFixed(1)}s`, railPts * comboState.mult);
+          const railMult = comboState.mult;
+          const railAwarded = addTrickToCombo(railPts, 'RAIL GRIND');
+          say('RAIL GRIND!', `${S.grindTime.toFixed(1)}s`, railAwarded * railMult);
           playChord([523.25, 783.99], 0.22, 0.12);
         }
         S.grinding = false;
@@ -5449,13 +5511,15 @@ function animate(now) {
       const fwdZ = -Math.cos(S.yaw);
       const slopeSteepness = Math.max(0, -slope);
 
-      const gravBoost = (18 + slopeSteepness * 92) * accelMult;
-      const tuckBoost = tuck * 28 * accelMult;
-      const drag = 0.26 + brake * 2.55;
+      // Quadratic air drag gives a natural top speed (~120 km/h cruising, ~175 km/h tucked) that upgrades raise.
+      const gravBoost = (9 + slopeSteepness * 60) * accelMult;
+      const tuckBoost = tuck * 9 * accelMult;
 
       let forwardSpeed = Math.hypot(S.vx, S.vz);
-      forwardSpeed += (gravBoost + tuckBoost) * dt;
-      forwardSpeed *= Math.max(0, 1 - drag * dt);
+      const airDrag = (tuck ? 0.0052 : 0.006) * forwardSpeed * forwardSpeed;
+      const snowDrag = 0.05 * forwardSpeed + Math.abs(steer) * 0.09 * forwardSpeed;
+      const brakeDrag = brake * 2.2 * forwardSpeed;
+      forwardSpeed += (gravBoost + tuckBoost - airDrag - snowDrag - brakeDrag) * dt;
       forwardSpeed = THREE.MathUtils.clamp(forwardSpeed, 4.5, maxSpeedCap);
 
       const targetVx = fwdX * forwardSpeed + steer * 5.2;
@@ -5468,17 +5532,7 @@ function animate(now) {
       S.z += S.vz * dt;
 
       const tc = trackCenter(S.z);
-      const laneX = S.x - tc;
-      const maxLane = activeMap.trackWidth * 0.5 - 1.2;
-
-      if (Math.abs(laneX) > maxLane) {
-        if (getEffectiveGameMode() === 'race' && Math.abs(S.vx) > 13.5) {
-          triggerWipeout(t('crashBarrier'));
-          return;
-        }
-        S.x = tc + Math.sign(laneX) * maxLane;
-        S.vx *= -0.18;
-      }
+      collideWithTrackBarrier(tc, true);
 
       const safeLaneX = S.x - tc;
       const supportY = getSkiSupportHeight(safeLaneX, S.z, S.yaw);
@@ -5496,6 +5550,7 @@ function animate(now) {
         S.airTime = 0;
         jumpHoldTime = 0;
         jumpBuffered = false;
+        S.airSource = 'kicker';
         playTone(430, 0.22, 'triangle', 0.16);
       } else if (!kickerHit && wasOnKicker && forwardSpeed > 11.5) {
         const launchBoost = computeLaunchVy(true, jumpHoldTime, 0.35, wasOnKicker);
@@ -5504,6 +5559,7 @@ function animate(now) {
         S.airTime = 0;
         jumpHoldTime = 0;
         jumpBuffered = false;
+        S.airSource = 'kicker';
         playTone(410, 0.2, 'triangle', 0.15);
       } else if (prevGroundVy > 1.8 && groundVy < prevGroundVy - 3.6 && forwardSpeed > 13) {
         S.vy = Math.max(prevGroundVy * 0.92, computeLaunchVy(true, jumpHoldTime, prevGroundVy / Math.max(1, forwardSpeed)));
@@ -5511,6 +5567,7 @@ function animate(now) {
         S.airTime = 0;
         jumpHoldTime = 0;
         jumpBuffered = false;
+        S.airSource = 'kicker';
         playTone(390, 0.2, 'triangle', 0.14);
       } else {
         S.y = supportY;
@@ -5529,6 +5586,7 @@ function animate(now) {
       S.x += (S.vx + steer * 2.6) * dt;
       S.z += S.vz * dt;
       S.y += S.vy * dt;
+      collideWithTrackBarrier(trackCenter(S.z), false);
 
       if (Math.abs(steer) > .08) S.spinV = THREE.MathUtils.lerp(S.spinV, steer * 6.9 * spinMult, 8 * dt);
       else S.spinV *= Math.pow(.2, dt);
@@ -5592,9 +5650,10 @@ function animate(now) {
           return;
         }
 
-        const sp = Math.round(S.totalSpin / (Math.PI / 2)) * 90;
-        const fl = Math.round(S.totalFlip / (Math.PI * 2));
-        const rl = Math.round(S.totalRoll / (Math.PI * 2));
+        const sp = Math.min(1440, Math.round(S.totalSpin / (Math.PI / 2)) * 90);
+        const fl = Math.min(3, Math.round(S.totalFlip / (Math.PI * 2)));
+        const rl = Math.min(3, Math.round(S.totalRoll / (Math.PI * 2)));
+        const fromHop = S.airSource !== 'kicker';
         const switchBonusMult = S.switchStance ? 1.25 : 1.0;
 
         if ((sp % 360) === 180) {
@@ -5619,15 +5678,17 @@ function animate(now) {
             label = parts.join(' + ');
           }
 
-          const rawPts = (fl * 900 + rl * 850 + sp * 3.1 + (grab !== 'NONE' ? 350 : 0) + S.airTime * 240 + (S.corkMix > 0.25 ? 450 : 0)) * switchBonusMult;
-          const basePts = Math.round(rawPts);
-          addTrickToCombo(basePts, label);
-          const displayedPts = basePts * comboState.mult;
+          const rawPts = (fl * 900 + rl * 850 + sp * 3.1 + (grab !== 'NONE' ? 350 : 0) + Math.min(S.airTime, 3) * 240 + (S.corkMix > 0.25 ? 450 : 0)) * switchBonusMult;
+          // Flat-ground hops are worth far less and don't grow the multiplier, so hop-spinning can't chain forever.
+          const basePts = Math.round(rawPts * (fromHop ? 0.3 : 1));
+          const awardedPts = addTrickToCombo(basePts, label, !fromHop);
+          const displayedPts = awardedPts * comboState.mult;
           const gradeStr = `${S.switchStance ? 'SWITCH · ' : ''}COMBO ×${comboState.mult}`;
           say(label, gradeStr, displayedPts);
           playChord([523.25, 659.25, 783.99], .26, .13);
         }
         spawnSnowSpray(S.x, S.y, S.z, S.vx, S.vz, 9, false);
+        S.airSource = 'hop';
         S.spin = S.pitch = S.roll = S.spinV = S.pitchV = S.rollV = 0;
         S.totalSpin = S.totalFlip = S.totalRoll = S.corkMix = 0;
       }
